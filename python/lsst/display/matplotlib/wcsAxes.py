@@ -29,11 +29,18 @@ approximation.
 
 __all__ = ["astFrameSetFromWcs", "WcsAxesManager"]
 
+import logging
+
 import astshim
+import matplotlib.artist
+import matplotlib.lines
 import matplotlib.text
+import matplotlib.transforms
 import starlink.Ast
-from matplotlib.backend_bases import TimerBase
+from matplotlib.backends.backend_agg import RendererAgg
 from starlink.Grf import grf_matplotlib
+
+_LOG = logging.getLogger(__name__)
 
 
 class _AstStringSource:
@@ -87,6 +94,76 @@ def astFrameSetFromWcs(wcs):
     return channel.read()
 
 
+class _MeasuringGrf(grf_matplotlib):
+    """The matplotlib grf, measuring text with a renderer of its own.
+
+    The AST axes are built while the canvas is being drawn, and some
+    versions of `starlink.Grf.grf_matplotlib` measure a string by drawing
+    it, so measuring with the canvas renderer would paint the measured
+    strings into the image being drawn.
+
+    Parameters
+    ----------
+    axes : `matplotlib.axes.Axes`
+        The axes to draw on.
+    renderer : `matplotlib.backend_bases.RendererBase`
+        Renderer used only to measure text.
+    """
+
+    def __init__(self, axes, renderer):
+        self._measuringRenderer = renderer
+        super().__init__(axes)
+
+    def find_renderer(self, fig):
+        return self._measuringRenderer
+
+
+class _AstAxesArtist(matplotlib.artist.Artist):
+    """Draw the AST axes of a `WcsAxesManager`.
+
+    The AST artists are rebuilt when this artist is drawn if the view or
+    the axes geometry differs from what they were built for, so the draw
+    that shows a new view also shows axes laid out for it.  The AST
+    artists are held by this artist rather than by the axes because the
+    axes collect the children they will draw before drawing any of them.
+
+    Parameters
+    ----------
+    manager : `WcsAxesManager`
+        The manager whose AST artists are drawn.
+    """
+
+    def __init__(self, manager):
+        super().__init__()
+        self._manager = manager
+        self.set_zorder(matplotlib.lines.Line2D.zorder)
+        # The AST artists carry their own clipping: the lines are clipped
+        # to the axes, but the labels outside the axes must not be.
+        self.set_clip_on(False)
+
+    @matplotlib.artist.allow_rasterization
+    def draw(self, renderer):
+        if not self.get_visible():
+            return
+        self._manager._rebuildIfChanged()
+        for artist in sorted(self._manager.artists, key=lambda a: a.get_zorder()):
+            artist.draw(renderer)
+        self.stale = False
+
+    def get_window_extent(self, renderer=None):
+        return self._union([a.get_window_extent(renderer) for a in self._manager.artists])
+
+    def get_tightbbox(self, renderer=None):
+        return self._union([a.get_tightbbox(renderer) for a in self._manager.artists])
+
+    @staticmethod
+    def _union(boxes):
+        boxes = [box for box in boxes if box is not None]
+        if not boxes:
+            return matplotlib.transforms.Bbox.null()
+        return matplotlib.transforms.Bbox.union(boxes)
+
+
 class WcsAxesManager:
     """Manage AST-drawn sky coordinate axes on a matplotlib Axes.
 
@@ -119,6 +196,14 @@ class WcsAxesManager:
 
     Notes
     -----
+    The AST axes are built when the manager is created, and rebuilt
+    whenever the canvas is drawn with view limits, an axes size or a
+    figure dpi that differ from those they were last built for.  A zoom,
+    pan or resize therefore costs a single canvas draw, which shows the
+    new view with axes laid out for it.  A failure to rebuild during a
+    draw is logged and leaves the view without AST axes until it next
+    changes.
+
     AST colour values are 1-based indices into the grf colour table
     (see `starlink.Grf.grf_matplotlib`), not colour names:
     1=default, 2=red, 3=green, 4=blue, 5=cyan, 6=magenta, 7=yellow,
@@ -133,6 +218,7 @@ class WcsAxesManager:
         self._useSexagesimal = useSexagesimal
         self._extraOptions = extraOptions
         self.artists = []
+        self._builtFor = None
 
         self._savedVisibility = (
             axes.xaxis.get_visible(),
@@ -144,17 +230,8 @@ class WcsAxesManager:
         for spine in axes.spines.values():
             spine.set_visible(False)
 
-        self._redrawing = False
-        self._redrawTimer = None
-        self._renderedSize = None
-        self._callbackIds = [
-            axes.callbacks.connect("xlim_changed", self._onLimitsChanged),
-            axes.callbacks.connect("ylim_changed", self._onLimitsChanged),
-        ]
-        # A figure resize changes the axes size without changing the view
-        # limits, so the labels must be re-spaced for the new geometry too.
-        self._resizeCallbackId = axes.get_figure().canvas.mpl_connect(
-            "resize_event", self._onResize)
+        self._astArtist = _AstAxesArtist(self)
+        axes.add_artist(self._astArtist)
 
         try:
             self.draw()
@@ -178,115 +255,80 @@ class WcsAxesManager:
         return ", ".join(options)
 
     def draw(self):
-        """Draw (or redraw) the AST axes for the current view limits."""
-        self._removeArtists()
+        """Build the AST axes for the current view now.
 
-        xlo, xhi = self._axes.get_xlim()
-        ylo, yhi = self._axes.get_ylim()
+        The axes are otherwise rebuilt as needed when the canvas is drawn;
+        building them here raises any AST failure to the caller.
+        """
+        self._build()
+        self._astArtist.stale = True
+
+    def _viewState(self):
+        """Return the state that the layout of the AST axes depends on:
+        the view limits, the axes size in pixels and the figure dpi.
+        """
+        bbox = self._axes.bbox
+        return (self._axes.get_xlim(), self._axes.get_ylim(),
+                bbox.width, bbox.height, self._axes.get_figure().dpi)
+
+    def _rebuildIfChanged(self):
+        """Rebuild the AST axes if the view has changed since the last
+        build; called while the canvas is being drawn.
+
+        A failure is logged rather than raised so that the rest of the
+        figure is still drawn.
+        """
+        if self._viewState() == self._builtFor:
+            return
+        try:
+            self._build()
+        except Exception as e:
+            _LOG.warning("Unable to draw WCS axes for the current view (%s)", e)
+
+    def _build(self):
+        """Build the AST artists for the current view and axes geometry.
+
+        The grf adds what it draws to the axes, so the new artists are
+        detached from the axes and held by this manager instead, to be
+        drawn by its `_AstAxesArtist`.  The axes are not marked stale by
+        any of this: nothing they draw changes, and a figure marked stale
+        while it is being drawn can make an interactive backend draw it
+        again.
+        """
+        ax = self._axes
+        fig = ax.get_figure()
+        self.artists = []
+        # Recorded first so that a failure is not retried until the view
+        # changes again.
+        self._builtFor = self._viewState()
+
+        xlo, xhi = ax.get_xlim()
+        ylo, yhi = ax.get_ylim()
         box = (xlo, ylo, xhi, yhi)
+        renderer = RendererAgg(fig.bbox.width, fig.bbox.height, fig.dpi)
 
-        before = set(self._axes.lines) | set(self._axes.texts)
+        before = set(ax.lines) | set(ax.texts)
+        staleCallback = ax.stale_callback
+        ax.stale_callback = None
         try:
             plot = starlink.Ast.Plot(self._frameSet, box, box,
-                                     grf_matplotlib(self._axes),
+                                     _MeasuringGrf(ax, renderer),
                                      self._plotOptions())
             plot.grid()
-        except Exception:
+        finally:
             # grid() may have drawn some artists before failing.
-            for artist in list(self._axes.lines) + list(self._axes.texts):
-                if artist not in before:
-                    artist.remove()
-            raise
-        self.artists = [a for a in list(self._axes.lines) + list(self._axes.texts)
-                        if a not in before]
+            built = [a for a in list(ax.lines) + list(ax.texts) if a not in before]
+            for artist in built:
+                artist.remove()
+            ax.stale_callback = staleCallback
 
-        # Axes.add_artist clips to the axes patch but the exterior
-        # labels sit just outside it.
-        for artist in self.artists:
+        for artist in built:
+            artist.set_figure(fig)
+            # The axes clipped every artist to the axes patch, but the
+            # exterior labels sit just outside it.
             if isinstance(artist, matplotlib.text.Text):
                 artist.set_clip_on(False)
-
-        # Record the size the labels were spaced for, so a later resize
-        # event that leaves the size unchanged can be ignored.
-        self._renderedSize = self._canvasSize()
-
-    def _canvasSize(self):
-        """Return the current canvas size in device pixels."""
-        return tuple(self._axes.get_figure().canvas.get_width_height())
-
-    def _removeArtists(self):
-        """Remove the AST artists from the axes."""
-        for artist in self.artists:
-            try:
-                artist.remove()
-            except (ValueError, NotImplementedError):
-                # Already gone, e.g. the axes were cleared.
-                pass
-        self.artists = []
-
-    # Idle time before redrawing after a view change.  Interactive
-    # panning and zooming change the limits on every mouse-motion
-    # event, and a full AST rebuild per event is far too slow.
-    _redrawDelayMs = 200
-
-    def _onLimitsChanged(self, axes):
-        """Schedule a redraw for new view limits; matplotlib callback.
-
-        The ``axes`` argument (the axes the callback fired for) is unused.
-        """
-        self._scheduleRedraw()
-
-    def _onResize(self, event):
-        """Schedule a redraw for a new figure size; matplotlib callback.
-
-        The ``event`` argument (the resize event) is unused.  Interactive
-        web backends (e.g. ipympl) emit ``resize_event`` repeatedly at the
-        size the figure already has, and a redraw repaints the canvas,
-        which prompts yet another such event; acting on every one produces
-        an unbounded rebuild loop.  Rebuild only when the canvas has
-        actually changed size since it was last drawn.
-        """
-        if self._canvasSize() == self._renderedSize:
-            return
-        self._scheduleRedraw()
-
-    def _scheduleRedraw(self):
-        """Debounce a rebuild of the AST axes after a view or size change.
-
-        The redraw is debounced with a one-shot timer so that a stream of
-        changes (interactive panning or zooming, the x/y pair from a single
-        zoom, or a drag-resize) produces a single rebuild once the view
-        settles.  Backends without a running event loop cannot fire timers,
-        so there the redraw happens immediately.
-        """
-        if self._redrawing:
-            return
-        if self._redrawTimer is None:
-            canvas = self._axes.get_figure().canvas
-            timer = canvas.new_timer(interval=self._redrawDelayMs)
-            if type(timer) is TimerBase:
-                # The base class is a no-op that never fires.
-                self._redrawNow()
-                return
-            timer.single_shot = True
-            timer.add_callback(self._redrawNow)
-            self._redrawTimer = timer
-        self._redrawTimer.stop()
-        self._redrawTimer.start()
-
-    def _redrawNow(self):
-        """Rebuild the AST axes for the current view and repaint."""
-        if not self._callbackIds:
-            # The manager was removed while a redraw was pending.
-            return
-        if self._redrawing:
-            return
-        self._redrawing = True
-        try:
-            self.draw()
-        finally:
-            self._redrawing = False
-        self._axes.get_figure().canvas.draw_idle()
+        self.artists = built
 
     def setSexagesimal(self, useSexagesimal):
         """Switch between sexagesimal and decimal degree labels.
@@ -303,15 +345,12 @@ class WcsAxesManager:
 
     def remove(self):
         """Remove the AST axes and restore matplotlib's axis furniture."""
-        if self._redrawTimer is not None:
-            self._redrawTimer.stop()
-            self._redrawTimer = None
-        for callbackId in self._callbackIds:
-            self._axes.callbacks.disconnect(callbackId)
-        self._callbackIds = []
-        self._axes.get_figure().canvas.mpl_disconnect(self._resizeCallbackId)
-
-        self._removeArtists()
+        try:
+            self._astArtist.remove()
+        except (ValueError, NotImplementedError):
+            # Already gone, e.g. the axes were cleared.
+            pass
+        self.artists = []
 
         xVisible, yVisible, spines = self._savedVisibility
         self._axes.xaxis.set_visible(xVisible)

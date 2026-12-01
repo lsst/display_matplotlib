@@ -100,10 +100,13 @@ class WcsAxesManagerTestCase(lsst.utils.tests.TestCase):
     def testDrawCreatesArtists(self):
         ax, manager = makeWcsAxes()
         self.assertGreater(len(manager.artists), 0)
-        # All tracked artists really are in the axes.
+        # The AST artists are drawn by a single artist on the axes rather
+        # than held by the axes themselves, so the axes cannot have
+        # collected a stale set of them when a draw rebuilds them.
+        self.assertEqual(len(ax.artists), 1)
         axesArtists = set(ax.lines) | set(ax.texts)
         for artist in manager.artists:
-            self.assertIn(artist, axesArtists)
+            self.assertNotIn(artist, axesArtists)
         # Sky axis labels come from the AST SkyFrame.
         texts = [a.get_text() for a in manager.artists
                  if isinstance(a, matplotlib.text.Text)]
@@ -142,85 +145,150 @@ class WcsAxesManagerTestCase(lsst.utils.tests.TestCase):
                       if isinstance(a, matplotlib.text.Text)]
         self.assertTrue(any(":" in label for label in tickLabels))
 
-    def testRedrawOnLimitChange(self):
+    def testRebuildOnDrawAfterLimitChange(self):
+        """A view change rebuilds the axes in the next canvas draw."""
         ax, manager = makeWcsAxes()
         oldArtists = list(manager.artists)
         ax.set_xlim(50, 150)
         ax.set_ylim(40, 110)
+        # Nothing is rebuilt until the new view is drawn.
+        self.assertEqual(manager.artists, oldArtists)
+        ax.get_figure().canvas.draw()
         self.assertGreater(len(manager.artists), 0)
         self.assertNotEqual(manager.artists, oldArtists)
-        # The old artists must be gone from the axes.
-        axesArtists = set(ax.lines) | set(ax.texts)
-        for artist in oldArtists:
-            self.assertNotIn(artist, axesArtists)
 
-    def testRedrawOnResize(self):
+    def testRebuildOnDrawAfterResize(self):
         """Resizing the figure re-spaces the labels for the new geometry."""
-        from matplotlib.backend_bases import ResizeEvent
-
         ax, manager = makeWcsAxes()
         oldArtists = list(manager.artists)
         fig = ax.get_figure()
         fig.set_size_inches(3, 3)
-        ResizeEvent("resize_event", fig.canvas)._process()
+        fig.canvas.draw()
         self.assertGreater(len(manager.artists), 0)
         self.assertNotEqual(manager.artists, oldArtists)
-        # The old artists must be gone from the axes.
-        axesArtists = set(ax.lines) | set(ax.texts)
-        for artist in oldArtists:
-            self.assertNotIn(artist, axesArtists)
 
-    def testResizeIgnoresUnchangedSize(self):
-        """A resize event at the current size must not trigger a rebuild.
+    def testNoRebuildWhenViewUnchanged(self):
+        """Drawing at the view and size already built for keeps the axes.
 
-        Interactive web backends (e.g. ipympl) emit resize events
-        repeatedly at the size the figure already has, and a rebuild
-        repaints the canvas and prompts yet another event; acting on each
-        one drives an unbounded repaint loop.
+        Interactive web backends (e.g. ipympl) repaint repeatedly at the
+        size the figure already has, so a draw must only rebuild the axes
+        when the view limits or the axes geometry have changed.
         """
-        from matplotlib.backend_bases import ResizeEvent
-
         ax, manager = makeWcsAxes()
         oldArtists = list(manager.artists)
-        ResizeEvent("resize_event", ax.get_figure().canvas)._process()
+        canvas = ax.get_figure().canvas
+        canvas.draw()
+        canvas.draw()
         self.assertEqual(manager.artists, oldArtists)
 
-    def testDebouncedRedraw(self):
-        """With a working timer, drag events coalesce into one redraw."""
+    def testViewChangeRequestsNoFurtherDraw(self):
+        """A view change is shown by a single canvas draw.
+
+        The axes are rebuilt inside the draw that shows the new view, so
+        nothing may schedule a second draw to show the rebuilt axes.
+        """
         from matplotlib.backend_bases import TimerBase
-
-        starts = []
-
-        class FakeTimer(TimerBase):
-            def _timer_start(self):
-                starts.append(self)
-
-            def _timer_stop(self):
-                pass
 
         ax, manager = makeWcsAxes()
         canvas = ax.get_figure().canvas
-        canvas.new_timer = lambda interval=None: FakeTimer(interval=interval)
+        timers = []
+        drawRequests = []
 
+        def newTimer(*args, **kwargs):
+            timers.append(None)
+            return TimerBase(*args, **kwargs)
+
+        canvas.new_timer = newTimer
+        canvas.draw_idle = lambda *args, **kwargs: drawRequests.append(None)
         oldArtists = list(manager.artists)
-        for i in range(5):
-            ax.set_xlim(-0.5 + i, 199.5 + i)
-            ax.set_ylim(-0.5 + i, 149.5 + i)
-        # No redraw yet: the debounce timer is pending.
-        self.assertEqual(manager.artists, oldArtists)
-        self.assertGreater(len(starts), 0)
-        # Fire the pending timer: exactly one rebuild for the new view.
-        manager._redrawTimer._on_timer()
+        ax.set_xlim(50, 150)
+        ax.set_ylim(40, 110)
+        canvas.draw()
         self.assertNotEqual(manager.artists, oldArtists)
-        axesArtists = set(ax.lines) | set(ax.texts)
-        for artist in oldArtists:
-            self.assertNotIn(artist, axesArtists)
+        self.assertEqual(timers, [])
+        self.assertEqual(drawRequests, [])
+
+    def testRebuildDuringDrawLeavesFigureClean(self):
+        """Rebuilding inside a draw must not mark the figure stale.
+
+        Interactive backends redraw a stale figure, so the artists made
+        and detached while rebuilding must not report a change to it.
+        """
+        ax, manager = makeWcsAxes()
+        fig = ax.get_figure()
+        fig.canvas.draw()
+        staleMarks = []
+        fig.stale_callback = lambda artist, val: staleMarks.append(val)
+        fig.canvas.draw()
+        nBaseline = len(staleMarks)
+
+        ax.set_xlim(50, 150)
+        staleMarks.clear()
+        oldArtists = list(manager.artists)
+        fig.canvas.draw()
+        self.assertNotEqual(manager.artists, oldArtists)
+        self.assertEqual(len(staleMarks), nBaseline)
+
+    def testRebuiltArtistsAreRendered(self):
+        """The artists rebuilt during a draw are the ones it renders."""
+        ax, manager = makeWcsAxes()
+        canvas = ax.get_figure().canvas
+        # The Agg canvas re-uses its renderer while the figure size and
+        # dpi are unchanged, so this records the strings the draw renders.
+        renderer = canvas.get_renderer()
+        drawText = renderer.draw_text
+        rendered = []
+
+        def recordText(gc, x, y, s, *args, **kwargs):
+            rendered.append(s)
+            return drawText(gc, x, y, s, *args, **kwargs)
+
+        renderer.draw_text = recordText
+        ax.set_xlim(50, 150)
+        ax.set_ylim(40, 110)
+        canvas.draw()
+        expected = [a.get_text() for a in manager.artists
+                    if isinstance(a, matplotlib.text.Text) and a.get_text()]
+        self.assertGreater(len(expected), 0)
+        self.assertEqual(sorted(rendered), sorted(expected))
+
+    def testTightBboxIncludesLabels(self):
+        """The exterior labels count towards the figure's tight bbox."""
+        ax, manager = makeWcsAxes()
+        fig = ax.get_figure()
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+        # Pad by a pixel for the rounding of the inch to pixel conversion.
+        tight = fig.get_tightbbox(renderer).transformed(fig.dpi_scale_trans).padded(1.0)
+        for artist in manager.artists:
+            if isinstance(artist, matplotlib.text.Text) and artist.get_text():
+                box = artist.get_window_extent(renderer)
+                self.assertTrue(tight.contains(box.x0, box.y0), artist.get_text())
+                self.assertTrue(tight.contains(box.x1, box.y1), artist.get_text())
+
+    def testRebuildFailureDuringDraw(self):
+        """An AST failure while drawing drops the axes, not the draw.
+
+        The failure is reported once for the view it happened at, not
+        again on every repaint of that view.
+        """
+        ax, manager = makeWcsAxes()
+        manager._extraOptions = "NoSuchAttr=1"
+        ax.set_xlim(50, 150)
+        canvas = ax.get_figure().canvas
+        with self.assertLogs("lsst.display.matplotlib.wcsAxes", level="WARNING"):
+            canvas.draw()
+        self.assertEqual(manager.artists, [])
+        with self.assertNoLogs("lsst.display.matplotlib.wcsAxes", level="WARNING"):
+            canvas.draw()
 
     def testNoRedrawAfterRemove(self):
         ax, manager = makeWcsAxes()
         manager.remove()
         ax.set_xlim(50, 150)
+        ax.get_figure().canvas.draw()
         self.assertEqual(manager.artists, [])
+        self.assertEqual(len(ax.artists), 0)
         self.assertEqual(len(ax.lines), 0)
 
     def testSetSexagesimal(self):
@@ -251,7 +319,7 @@ class WcsAxesManagerTestCase(lsst.utils.tests.TestCase):
         self.assertTrue(ax.yaxis.get_visible())
         for spine in ax.spines.values():
             self.assertTrue(spine.get_visible())
-        self.assertEqual(len(ax.lines) + len(ax.texts), 0)
+        self.assertEqual(len(ax.lines) + len(ax.texts) + len(ax.artists), 0)
 
     def testRemove(self):
         ax, manager = makeWcsAxes()
@@ -259,6 +327,7 @@ class WcsAxesManagerTestCase(lsst.utils.tests.TestCase):
         self.assertEqual(manager.artists, [])
         self.assertEqual(len(ax.lines), 0)
         self.assertEqual(len(ax.texts), 0)
+        self.assertEqual(len(ax.artists), 0)
         self.assertTrue(ax.xaxis.get_visible())
         self.assertTrue(ax.yaxis.get_visible())
         for spine in ax.spines.values():
@@ -334,12 +403,15 @@ class WcsAxesDisplayTestCase(lsst.utils.tests.TestCase):
         display.mtv(exposure)
         fig = display._impl._figure
         ax = fig.gca()
+        manager = display._impl._wcsAxesManagers[ax]
         fig.canvas.draw()
         renderer = fig.canvas.get_renderer()
 
         # Numeric tick labels drawn horizontally (the bottom, RA axis).
         boxes = []
-        for artist in ax.texts:
+        for artist in manager.artists:
+            if not isinstance(artist, matplotlib.text.Text):
+                continue
             text = artist.get_text()
             if text in ("Right ascension", "Declination"):
                 continue
@@ -372,14 +444,14 @@ class WcsAxesDisplayTestCase(lsst.utils.tests.TestCase):
         impl = display._impl
         ax = impl._figure.gca()
         manager = impl._wcsAxesManagers[ax]
-        nAstLines = sum(1 for a in manager.artists if a in set(ax.lines))
+        astArtists = list(manager.artists)
+        axesArtists = list(ax.artists)
         display.dot("+", 100, 75)
-        self.assertGreater(len(ax.lines), nAstLines)
+        self.assertGreater(len(ax.lines), 0)
         display.erase()
-        self.assertEqual(len(ax.lines), nAstLines)
-        axesArtists = set(ax.lines) | set(ax.texts)
-        for artist in manager.artists:
-            self.assertIn(artist, axesArtists)
+        self.assertEqual(len(ax.lines), 0)
+        self.assertEqual(list(ax.artists), axesArtists)
+        self.assertEqual(manager.artists, astArtists)
 
     def testFallbackRestoresPixelAxes(self):
         display = afwDisplay.Display(frame=self.frame, astPlotOptions="NoSuchAttr=1")
@@ -405,11 +477,11 @@ class WcsAxesDisplayTestCase(lsst.utils.tests.TestCase):
         display.mtv(self.makeExposure())
         impl = display._impl
         ax = impl._figure.gca()
-        nTexts = len(ax.texts)
+        nArtists = len(ax.artists)
         display.mtv(self.makeExposure())
         ax = impl._figure.gca()
         self.assertEqual(len(impl._wcsAxesManagers), 1)
-        self.assertEqual(len(ax.texts), nTexts)
+        self.assertEqual(len(ax.artists), nArtists)
 
     def testUseSexagesimalRedraws(self):
         display = afwDisplay.Display(frame=self.frame)
