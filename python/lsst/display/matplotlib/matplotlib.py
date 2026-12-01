@@ -563,8 +563,9 @@ class DisplayImpl(virtualDevice.DisplayImpl):
         # The colorbar is attached with an axes divider that only resizes
         # this axes on the next draw.  AST spaces the labels using the
         # axes geometry as it stands when it measures them, so realise the
-        # pending resize first; otherwise the labels are laid out for the
-        # wider, pre-colorbar axes and collide once the axes shrinks.
+        # pending resize first; otherwise the labels built here are laid
+        # out for the wider, pre-colorbar axes and must be built again
+        # when the figure is first drawn.
         self._figure.draw_without_rendering()
 
         try:
@@ -625,12 +626,11 @@ class DisplayImpl(virtualDevice.DisplayImpl):
     def _erase(self):
         """Erase the display, keeping any WCS axes"""
 
+        # The WCS axes are drawn by an artist that is not among the lines,
+        # texts and patches removed here.
         for axis in self._figure.axes:
-            manager = self._wcsAxesManagers.get(axis)
-            keep = set(manager.artists) if manager is not None else set()
             for artist in list(axis.lines) + list(axis.texts) + list(axis.patches):
-                if artist not in keep:
-                    artist.remove()
+                artist.remove()
 
         self._figure.canvas.draw_idle()
 
