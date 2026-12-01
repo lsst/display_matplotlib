@@ -94,6 +94,14 @@ def makeWcsAxes(**kwargs):
     return ax, manager
 
 
+def sendMouseEvent(canvas, name, button=1):
+    """Deliver a mouse button event at the middle of the canvas."""
+    from matplotlib.backend_bases import MouseEvent
+
+    width, height = canvas.get_width_height()
+    MouseEvent(name, canvas, width/2, height/2, button=button)._process()
+
+
 class WcsAxesManagerTestCase(lsst.utils.tests.TestCase):
     """Tests for WcsAxesManager drawing and artist lifecycle."""
 
@@ -282,11 +290,68 @@ class WcsAxesManagerTestCase(lsst.utils.tests.TestCase):
         with self.assertNoLogs("lsst.display.matplotlib.wcsAxes", level="WARNING"):
             canvas.draw()
 
+    def testNoRebuildWhileButtonHeld(self):
+        """Draws made while a mouse button is held, as when dragging to
+        pan, move the existing axes with the view instead of rebuilding
+        them; releasing the button requests the draw that rebuilds them.
+        """
+        ax, manager = makeWcsAxes()
+        canvas = ax.get_figure().canvas
+        drawRequests = []
+        canvas.draw_idle = lambda *args, **kwargs: drawRequests.append(None)
+        oldArtists = list(manager.artists)
+
+        sendMouseEvent(canvas, "button_press_event")
+        for shift in (10, 20, 30):
+            ax.set_xlim(-0.5 + shift, 199.5 + shift)
+            canvas.draw()
+        self.assertEqual(manager.artists, oldArtists)
+        self.assertEqual(drawRequests, [])
+
+        sendMouseEvent(canvas, "button_release_event")
+        self.assertEqual(len(drawRequests), 1)
+        canvas.draw()
+        self.assertNotEqual(manager.artists, oldArtists)
+
+    def testClickRequestsNoDraw(self):
+        """A press and release that leave the view alone request no draw."""
+        ax, manager = makeWcsAxes()
+        canvas = ax.get_figure().canvas
+        drawRequests = []
+        canvas.draw_idle = lambda *args, **kwargs: drawRequests.append(None)
+        sendMouseEvent(canvas, "button_press_event")
+        sendMouseEvent(canvas, "button_release_event")
+        self.assertEqual(drawRequests, [])
+
+    def testLeavingFigureEndsDeferral(self):
+        """Leaving the figure ends the deferral of rebuilds, since a button
+        released outside the figure sends no release event.
+        """
+        from matplotlib.backend_bases import LocationEvent
+
+        ax, manager = makeWcsAxes()
+        canvas = ax.get_figure().canvas
+        drawRequests = []
+        canvas.draw_idle = lambda *args, **kwargs: drawRequests.append(None)
+        oldArtists = list(manager.artists)
+        sendMouseEvent(canvas, "button_press_event")
+        ax.set_xlim(50, 150)
+        LocationEvent("figure_leave_event", canvas, 0, 0)._process()
+        self.assertEqual(len(drawRequests), 1)
+        canvas.draw()
+        self.assertNotEqual(manager.artists, oldArtists)
+
     def testNoRedrawAfterRemove(self):
         ax, manager = makeWcsAxes()
+        canvas = ax.get_figure().canvas
         manager.remove()
+        drawRequests = []
+        canvas.draw_idle = lambda *args, **kwargs: drawRequests.append(None)
+        sendMouseEvent(canvas, "button_press_event")
         ax.set_xlim(50, 150)
-        ax.get_figure().canvas.draw()
+        sendMouseEvent(canvas, "button_release_event")
+        self.assertEqual(drawRequests, [])
+        canvas.draw()
         self.assertEqual(manager.artists, [])
         self.assertEqual(len(ax.artists), 0)
         self.assertEqual(len(ax.lines), 0)

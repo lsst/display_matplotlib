@@ -204,6 +204,11 @@ class WcsAxesManager:
     draw is logged and leaves the view without AST axes until it next
     changes.
 
+    While a mouse button is held, as when dragging to pan, the rebuild is
+    deferred so that each frame of the drag costs only a render; the
+    existing axes move with the view until the button is released, which
+    requests the draw that rebuilds them.
+
     AST colour values are 1-based indices into the grf colour table
     (see `starlink.Grf.grf_matplotlib`), not colour names:
     1=default, 2=red, 3=green, 4=blue, 5=cyan, 6=magenta, 7=yellow,
@@ -232,6 +237,14 @@ class WcsAxesManager:
 
         self._astArtist = _AstAxesArtist(self)
         axes.add_artist(self._astArtist)
+
+        self._buttonHeld = False
+        canvas = axes.get_figure().canvas
+        self._callbackIds = [
+            canvas.mpl_connect("button_press_event", self._onButtonPress),
+            canvas.mpl_connect("button_release_event", self._onButtonRelease),
+            canvas.mpl_connect("figure_leave_event", self._onButtonRelease),
+        ]
 
         try:
             self.draw()
@@ -271,19 +284,40 @@ class WcsAxesManager:
         return (self._axes.get_xlim(), self._axes.get_ylim(),
                 bbox.width, bbox.height, self._axes.get_figure().dpi)
 
+    def _needsRebuild(self):
+        """Return whether the AST axes should be rebuilt: the view has
+        changed since they were last built and no mouse button is held.
+        """
+        return not self._buttonHeld and self._viewState() != self._builtFor
+
     def _rebuildIfChanged(self):
-        """Rebuild the AST axes if the view has changed since the last
-        build; called while the canvas is being drawn.
+        """Rebuild the AST axes if needed; called while the canvas is
+        being drawn.
 
         A failure is logged rather than raised so that the rest of the
         figure is still drawn.
         """
-        if self._viewState() == self._builtFor:
-            return
-        try:
-            self._build()
-        except Exception as e:
-            _LOG.warning("Unable to draw WCS axes for the current view (%s)", e)
+        if self._needsRebuild():
+            try:
+                self._build()
+            except Exception as e:
+                _LOG.warning("Unable to draw WCS axes for the current view (%s)", e)
+
+    def _onButtonPress(self, event):
+        """Defer rebuilds while the button is held; matplotlib callback."""
+        self._buttonHeld = True
+
+    def _onButtonRelease(self, event):
+        """End the deferral of rebuilds; matplotlib callback.
+
+        Also called when the pointer leaves the figure, since a button
+        released outside the figure sends no release event.  The draw
+        requested here is combined by interactive backends with the one
+        the navigation toolbar requests when a drag ends.
+        """
+        self._buttonHeld = False
+        if self._needsRebuild():
+            self._axes.get_figure().canvas.draw_idle()
 
     def _build(self):
         """Build the AST artists for the current view and axes geometry.
@@ -345,6 +379,12 @@ class WcsAxesManager:
 
     def remove(self):
         """Remove the AST axes and restore matplotlib's axis furniture."""
+        canvas = self._axes.get_figure().canvas
+        for callbackId in self._callbackIds:
+            canvas.mpl_disconnect(callbackId)
+        self._callbackIds = []
+        self._buttonHeld = False
+
         try:
             self._astArtist.remove()
         except (ValueError, NotImplementedError):
