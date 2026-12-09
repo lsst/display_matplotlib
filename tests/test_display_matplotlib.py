@@ -65,7 +65,15 @@ class AstFrameSetTestCase(lsst.utils.tests.TestCase):
     """Tests for the SkyWcs to pyast FrameSet conversion."""
 
     def testRoundTrip(self):
-        """The pyast FrameSet must reproduce pixelToSky exactly."""
+        """The pyast FrameSet must reproduce pixelToSky.
+
+        afw transforms through astshim, which links the C AST library,
+        while starlink-pyast bundles its own copy of AST.  When both are
+        the same AST build the results agree exactly, but the two
+        packages are versioned and released independently and can go
+        out of sync. Compare with a tolerance (1e-13 rad, ~2e-8 arcsec)
+        that absorbs that drift but is far below any real conversion error.
+        """
         from lsst.display.matplotlib.wcsAxes import astFrameSetFromWcs
 
         wcs = makeTestWcs()
@@ -73,8 +81,8 @@ class AstFrameSetTestCase(lsst.utils.tests.TestCase):
         for x, y in [(0.0, 0.0), (100.0, 75.0), (199.5, 149.5), (-20.0, 300.0)]:
             sky = wcs.pixelToSky(x, y)
             result = frameSet.tran([[x], [y]])
-            self.assertEqual(result[0][0], sky[0].asRadians())
-            self.assertEqual(result[1][0], sky[1].asRadians())
+            self.assertFloatsAlmostEqual(result[0][0], sky[0].asRadians(), rtol=0, atol=1e-13)
+            self.assertFloatsAlmostEqual(result[1][0], sky[1].asRadians(), rtol=0, atol=1e-13)
 
 
 def makeWcsAxes(**kwargs):
