@@ -24,6 +24,7 @@ Tests for display_matplotlib
 import unittest
 
 import matplotlib
+import numpy as np
 matplotlib.use("Agg")
 import matplotlib.figure  # noqa: E402
 import matplotlib.text  # noqa: E402
@@ -590,6 +591,25 @@ class DisplayMatplotlibTestCase(unittest.TestCase):
     def testSetAfwDisplayBackend(self):
         """Set the default backend to this package"""
         afwDisplay.setDefaultBackend("matplotlib")
+
+    def testHighestMaskPlane(self):
+        """A mask that uses all of the 32 bits of its pixels is drawn."""
+        planes = {f"PLANE{bit}": bit for bit in range(32)}
+        mask = afwImage.Mask(lsst.geom.Extent2I(6, 5), planes)
+        mask.array[1, 2] = 1
+        mask.array[3, 4] = np.iinfo(np.int32).min
+        maskedImage = afwImage.makeMaskedImage(afwImage.ImageF(mask.getBBox()), mask)
+        for fast in (False, True):
+            with self.subTest(fastMaskDisplay=fast):
+                figure = matplotlib.figure.Figure()
+                FigureCanvasAgg(figure)
+                display = afwDisplay.Display(figure, backend="matplotlib", fastMaskDisplay=fast)
+                display.mtv(maskedImage)
+                drawn = figure.gca().get_images()[-1].get_array()
+                if not fast:
+                    drawn = drawn[:, :, 3]  # the alpha channel
+                self.assertEqual({tuple(index) for index in np.argwhere(drawn).tolist()},
+                                 {(1, 2), (3, 4)})
 
     def testSetImageColormap(self):
         """This is a stand-in for an eventual testcase for changing image

@@ -443,6 +443,9 @@ class DisplayImpl(virtualDevice.DisplayImpl):
         dataArr = data.getArray()
 
         if isMask:
+            # The sign bit of the signed mask pixels is a valid mask plane.
+            dataArr = dataArr.view(np.uint32)
+
             maskPlanes = data.getMaskPlaneDict()
             nMaskPlanes = max(maskPlanes.values()) + 1
 
